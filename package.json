@@ -1,0 +1,12 @@
+{
+  "name": "esp32cam-viewer-proxy",
+  "version": "1.0.0",
+  "description": "ESP32-CAM MJPEG stream proxy for VPN + LED API",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}

@@ -1,0 +1,15 @@
+version: "3.8"
+
+services:
+  esp32cam-viewer:
+    build: .
+    container_name: esp32cam-viewer
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      ESPCAM_HOST: "192.168.0.50"
+      ESPCAM_PORT: "80"
+      PORT: "3000"
+    volumes:
+      - ./public:/app/public
