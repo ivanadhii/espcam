@@ -427,6 +427,30 @@
           <button class="btn-danger" onclick="ledOff()">LED OFF</button>
         </div>
       </div>
+
+      <div class="control-group">
+        <span class="control-label">Human Detection</span>
+
+        <div class="button-group">
+          <button class="btn-secondary" id="detectionToggle" onclick="toggleDetection()" style="flex: 1;">
+            <span id="detectionStatus">Detection OFF</span>
+          </button>
+        </div>
+
+        <div class="slider-control" style="margin-top: 12px;">
+          <div class="slider-label">
+            <span>Confidence Threshold</span>
+            <span class="slider-value" id="confidenceValue">50%</span>
+          </div>
+          <input type="range" id="confidenceSlider" min="30" max="90" value="50" step="5" oninput="updateConfidence()">
+        </div>
+
+        <div id="detectionInfo" style="margin-top: 12px; font-size: 0.8rem; color: #888; line-height: 1.5;">
+          <div>Model: <span id="modelStatus" style="color: #ffa500;">Loading...</span></div>
+          <div>Last Detection: <span id="lastDetection">Never</span></div>
+          <div>Cooldown: <span id="cooldownInfo">10 seconds</span></div>
+        </div>
+      </div>
     </div>
 
     <div id="status"></div>
@@ -615,6 +639,104 @@
     }, 1000); // Update every second
   }
 
+  // ================= HUMAN DETECTION FUNCTIONS =================
+  async function toggleDetection() {
+    try {
+      const response = await fetch('/api/detection/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+
+      const data = await response.json();
+
+      if (data.enabled) {
+        document.getElementById('detectionStatus').textContent = 'Detection ON';
+        document.getElementById('detectionToggle').className = 'btn-primary';
+        setStatus('Human detection enabled', 'success');
+      } else {
+        document.getElementById('detectionStatus').textContent = 'Detection OFF';
+        document.getElementById('detectionToggle').className = 'btn-secondary';
+        setStatus('Human detection disabled', 'success');
+      }
+
+      if (!data.modelLoaded) {
+        setStatus('Detection model still loading...', 'loading');
+      }
+    } catch (error) {
+      setStatus('Failed to toggle detection', 'error');
+      console.error('Detection toggle error:', error);
+    }
+  }
+
+  async function updateConfidence() {
+    const confidence = document.getElementById('confidenceSlider').value;
+    document.getElementById('confidenceValue').textContent = confidence + '%';
+
+    try {
+      await fetch('/api/detection/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          confidenceThreshold: parseFloat(confidence) / 100
+        })
+      });
+    } catch (error) {
+      console.error('Failed to update confidence:', error);
+    }
+  }
+
+  async function updateDetectionStatus() {
+    try {
+      const response = await fetch('/api/detection/status');
+      const data = await response.json();
+
+      // Update model status
+      if (data.modelLoaded) {
+        document.getElementById('modelStatus').textContent = 'Ready';
+        document.getElementById('modelStatus').style.color = '#2ecc71';
+      } else {
+        document.getElementById('modelStatus').textContent = 'Loading...';
+        document.getElementById('modelStatus').style.color = '#ffa500';
+      }
+
+      // Update last detection
+      if (data.lastDetection) {
+        const detectionTime = new Date(data.lastDetection);
+        const now = new Date();
+        const diffSeconds = Math.floor((now - detectionTime) / 1000);
+
+        let timeAgo;
+        if (diffSeconds < 60) {
+          timeAgo = diffSeconds + 's ago';
+        } else if (diffSeconds < 3600) {
+          timeAgo = Math.floor(diffSeconds / 60) + 'm ago';
+        } else {
+          timeAgo = detectionTime.toLocaleTimeString('id-ID');
+        }
+
+        document.getElementById('lastDetection').textContent = timeAgo;
+        document.getElementById('lastDetection').style.color = '#ffa500';
+      } else {
+        document.getElementById('lastDetection').textContent = 'Never';
+        document.getElementById('lastDetection').style.color = '#888';
+      }
+
+      // Update cooldown info
+      document.getElementById('cooldownInfo').textContent = data.config.cooldownSeconds + ' seconds';
+
+      // Update confidence slider
+      const confidencePercent = Math.round(data.config.confidenceThreshold * 100);
+      document.getElementById('confidenceSlider').value = confidencePercent;
+      document.getElementById('confidenceValue').textContent = confidencePercent + '%';
+
+    } catch (error) {
+      console.error('Failed to get detection status:', error);
+    }
+  }
+
+  // Update detection status every 2 seconds
+  setInterval(updateDetectionStatus, 2000);
+
   // Handle video loading error
   document.getElementById("videoFrame").addEventListener("error", function() {
     setStatus("Unable to connect to camera stream", "error");
@@ -631,6 +753,9 @@
     // Initialize auto brightness
     applyAutoBrightness();
     autoBrightnessInterval = setInterval(applyAutoBrightness, 60000); // Update every minute
+
+    // Initialize detection status
+    updateDetectionStatus();
   });
 
   // Cleanup on page unload

@@ -1,13 +1,176 @@
 // server.js
 const http = require("http");
 const express = require("express");
+const tf = require("@tensorflow/tfjs-node");
+const cocoSsd = require("@tensorflow-models/coco-ssd");
+const { createCanvas, loadImage } = require("canvas");
+const fetch = require("node-fetch");
 
 const app = express();
+app.use(express.json());
 
 // ================= CONFIG =================
 const ESP_HOST = process.env.ESPCAM_HOST || "192.168.0.50";
 const ESP_PORT = parseInt(process.env.ESPCAM_PORT || "80", 10);
 const PORT = parseInt(process.env.PORT || "3000", 10);
+
+// ================= HUMAN DETECTION CONFIG =================
+let detectionModel = null;
+let detectionEnabled = false;
+let detectionConfig = {
+  confidenceThreshold: 0.5,
+  cooldownSeconds: 10,
+  discordWebhook: "https://discord.com/api/webhooks/1462211648503681248/xHtkTpj9FFyzUYVaUPwKYg02boAvtDuMqN3ICD_ASXhtto7Q779S_ATKSqz8ApD5TjHd"
+};
+let lastDetectionTime = 0;
+let isProcessingDetection = false;
+
+// Load COCO-SSD model on startup
+async function loadDetectionModel() {
+  console.log("Loading COCO-SSD detection model...");
+  try {
+    detectionModel = await cocoSsd.load();
+    console.log("✓ Detection model loaded successfully");
+  } catch (error) {
+    console.error("Failed to load detection model:", error);
+  }
+}
+loadDetectionModel();
+
+// ================= HUMAN DETECTION FUNCTIONS =================
+async function detectHuman(jpegBuffer) {
+  if (!detectionModel || !detectionEnabled || isProcessingDetection) {
+    return null;
+  }
+
+  // Check cooldown
+  const now = Date.now();
+  if (now - lastDetectionTime < detectionConfig.cooldownSeconds * 1000) {
+    return null;
+  }
+
+  try {
+    isProcessingDetection = true;
+
+    // Load image from buffer and convert to canvas
+    const img = await loadImage(jpegBuffer);
+    const canvas = createCanvas(img.width, img.height);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+
+    // Convert canvas to tensor manually for Node.js environment
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const { data, width, height } = imageData;
+
+    // Create tensor from raw pixel data
+    const tensorImg = tf.browser.fromPixels({
+      data: new Uint8Array(data.buffer),
+      width,
+      height
+    });
+
+    // Run detection
+    const predictions = await detectionModel.detect(tensorImg);
+
+    // Clean up tensor
+    tensorImg.dispose();
+
+    // Filter for person detections
+    const humans = predictions.filter(
+      pred => pred.class === "person" && pred.score >= detectionConfig.confidenceThreshold
+    );
+
+    if (humans.length > 0) {
+      console.log(`🚨 Detected ${humans.length} human(s) with confidence: ${humans.map(h => (h.score * 100).toFixed(1) + '%').join(', ')}`);
+      lastDetectionTime = now;
+
+      // Send Discord notification with annotated image
+      await sendDiscordNotification(img, humans);
+
+      return humans;
+    }
+
+    return null;
+  } catch (error) {
+    console.error("Detection error:", error);
+    return null;
+  } finally {
+    isProcessingDetection = false;
+  }
+}
+
+async function sendDiscordNotification(image, detections) {
+  if (!detectionConfig.discordWebhook) {
+    console.log("Discord webhook not configured");
+    return;
+  }
+
+  try {
+    // Create canvas for annotation
+    const canvas = createCanvas(image.width, image.height);
+    const ctx = canvas.getContext("2d");
+
+    // Draw original image
+    ctx.drawImage(image, 0, 0);
+
+    // Draw bounding boxes
+    ctx.strokeStyle = "#FF0000";
+    ctx.lineWidth = 3;
+    ctx.font = "20px Arial";
+    ctx.fillStyle = "#FF0000";
+
+    detections.forEach((detection, idx) => {
+      const [x, y, width, height] = detection.bbox;
+
+      // Draw rectangle
+      ctx.strokeRect(x, y, width, height);
+
+      // Draw label
+      const label = `Person ${idx + 1}: ${(detection.score * 100).toFixed(1)}%`;
+      const textWidth = ctx.measureText(label).width;
+      ctx.fillStyle = "#FF0000";
+      ctx.fillRect(x, y - 25, textWidth + 10, 25);
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillText(label, x + 5, y - 7);
+    });
+
+    // Convert to buffer
+    const buffer = canvas.toBuffer("image/jpeg", { quality: 0.9 });
+
+    // Prepare Discord payload
+    const FormData = require("form-data");
+    const form = new FormData();
+
+    const timestamp = new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
+    const message = {
+      content: `🚨 **HUMAN DETECTED!**\n\n` +
+               `👥 **Count:** ${detections.length} person(s)\n` +
+               `📊 **Confidence:** ${detections.map(d => (d.score * 100).toFixed(1) + '%').join(', ')}\n` +
+               `🕒 **Time:** ${timestamp}\n` +
+               `📹 **Location:** ESP32-CAM Viewer`
+    };
+
+    form.append("payload_json", JSON.stringify(message));
+    form.append("file", buffer, {
+      filename: `detection_${Date.now()}.jpg`,
+      contentType: "image/jpeg"
+    });
+
+    // Send to Discord
+    const response = await fetch(detectionConfig.discordWebhook, {
+      method: "POST",
+      body: form
+    });
+
+    if (response.ok) {
+      console.log("✓ Discord notification sent successfully");
+    } else {
+      console.error("Discord notification failed:", response.status, await response.text());
+    }
+  } catch (error) {
+    console.error("Failed to send Discord notification:", error);
+  }
+}
 
 // ================= MULTI-CLIENT STREAM BROADCASTER =================
 let espConnection = null;
@@ -73,6 +236,14 @@ function connectToESP32() {
 
           if (jpegStart !== -1 && jpegEnd !== -1) {
             currentFrame = frame.slice(jpegStart, jpegEnd + 2);
+
+            // Run human detection (non-blocking)
+            if (detectionEnabled) {
+              detectHuman(currentFrame).catch(err => {
+                console.error("Detection failed:", err);
+              });
+            }
+
             broadcastFrame(frame);
           }
         }
@@ -227,6 +398,49 @@ app.get("/api/health", (req, res) => {
     status: "ok",
     esp: `http://${ESP_HOST}:${ESP_PORT}`,
     streamProxy: "/stream",
+  });
+});
+
+// ================= HUMAN DETECTION API =================
+app.post("/api/detection/toggle", (req, res) => {
+  detectionEnabled = !detectionEnabled;
+  console.log(`Human detection: ${detectionEnabled ? "ENABLED" : "DISABLED"}`);
+  res.json({
+    status: "ok",
+    enabled: detectionEnabled,
+    modelLoaded: !!detectionModel
+  });
+});
+
+app.get("/api/detection/status", (req, res) => {
+  res.json({
+    enabled: detectionEnabled,
+    modelLoaded: !!detectionModel,
+    config: detectionConfig,
+    lastDetection: lastDetectionTime > 0 ? new Date(lastDetectionTime).toISOString() : null,
+    cooldownRemaining: Math.max(0, (detectionConfig.cooldownSeconds * 1000) - (Date.now() - lastDetectionTime))
+  });
+});
+
+app.post("/api/detection/config", (req, res) => {
+  const { confidenceThreshold, cooldownSeconds, discordWebhook } = req.body;
+
+  if (confidenceThreshold !== undefined) {
+    detectionConfig.confidenceThreshold = Math.max(0.3, Math.min(0.9, parseFloat(confidenceThreshold)));
+  }
+
+  if (cooldownSeconds !== undefined) {
+    detectionConfig.cooldownSeconds = Math.max(1, parseInt(cooldownSeconds, 10));
+  }
+
+  if (discordWebhook !== undefined) {
+    detectionConfig.discordWebhook = discordWebhook;
+  }
+
+  console.log("Detection config updated:", detectionConfig);
+  res.json({
+    status: "ok",
+    config: detectionConfig
   });
 });
 
